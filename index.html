@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' wss:; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' wss: https:; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Alarma</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -44,6 +44,8 @@
   video { width: 100%; border-radius: 8px; background: #000; }
   .chico { font-size: 12px; color: #666; text-align: center; margin-top: 12px; }
   .pie { display: flex; gap: 8px; }
+  .avisos { margin-top: 14px; padding: 10px; border-radius: 8px; background: #f1f3f5; font-size: 14px; text-align: center; }
+  .avisos .btn { margin-top: 8px; }
   .pie .btn { font-size: 13px; padding: 10px; }
 </style>
 </head>
@@ -66,6 +68,7 @@
       <button class="btn-ctrl btn-desarmar" id="bDesarmar">🔓 Desactivar</button>
       <button class="btn-ctrl btn-panico" id="bPanico">🚨 PÁNICO</button>
     </div>
+    <div id="avisos" class="avisos oculto"></div>
     <div class="pie">
       <button class="btn gris" id="bAgregar2">➕ Otra alarma</button>
       <button class="btn gris" id="bQuitar">🗑️ Quitar de este celular</button>
@@ -90,7 +93,7 @@
   </div>
 
   <div id="instalar" class="chico oculto"></div>
-  <p class="chico" id="version">App de la alarma · v1.0</p>
+  <p class="chico" id="version">App de la alarma · v1.1</p>
 </div>
 
 <!-- Ventana del PIN -->

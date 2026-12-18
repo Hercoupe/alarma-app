@@ -1,11 +1,11 @@
-/* App de la alarma (PWA) v1.0
+/* App de la alarma (PWA) v1.1 (avisos push)
    - Se conecta por WebSocket seguro (wss) al broker MQTT de cada alarma.
    - Todo lo que va y viene con la central está cifrado y firmado con AES-256-GCM
      con una llave propia de ESTE celular (la entregó el QR). El broker no puede leer ni falsificar nada.
    - Los datos de cada alarma quedan guardados solo en este celular (localStorage).
 */
 'use strict';
-const VERSION = '1.0';
+const VERSION = '1.1';
 const enc = new TextEncoder(), dec = new TextDecoder();
 const $ = id => document.getElementById(id);
 
@@ -97,7 +97,7 @@ class MiniMqtt {
 let alarmas = [];
 try { alarmas = JSON.parse(localStorage.getItem('alarmas') || '[]'); } catch (e) { alarmas = []; }
 let sel = localStorage.getItem('sel') || '';
-function guardar() { localStorage.setItem('alarmas', JSON.stringify(alarmas)); localStorage.setItem('sel', sel); }
+function guardar() { localStorage.setItem('alarmas', JSON.stringify(alarmas)); localStorage.setItem('sel', sel); guardarLlavesSW(); }
 const vivo = {};   // por alarma: { mqtt, key, estado, on, pend, reintento }
 
 function validarAlta(a) {
@@ -110,7 +110,7 @@ function importarCodigo(texto) {
   let a; try { a = JSON.parse(b64uDecodeTexto(cod)); } catch (e) { return 'No reconozco ese código. Pedí que te muestren el QR de nuevo.'; }
   if (!validarAlta(a)) return 'El código está incompleto o dañado.';
   const id = a.u + '/' + a.d;
-  const reg = { id, a: String(a.a || 'Alarma').slice(0, 40), h: a.h, wp: a.wp || 8084, pa: a.pa || '/mqtt', u: a.u, pw: a.pw, d: a.d, k: a.k, n: a.n || '' };
+  const reg = { id, a: String(a.a || 'Alarma').slice(0, 40), h: a.h, wp: a.wp || 8084, pa: a.pa || '/mqtt', u: a.u, pw: a.pw, d: a.d, k: a.k, n: a.n || '', pu: typeof a.pu === 'string' ? a.pu : '' };
   const i = alarmas.findIndex(x => x.id === id || (x.u === a.u && x.h === a.h));
   if (i >= 0) { desconectar(alarmas[i].id); alarmas[i] = reg; } else alarmas.push(reg);
   sel = id; guardar();
@@ -141,7 +141,11 @@ async function conectar(al) {
     let datos;
     try { datos = JSON.parse(await descifrar(v.key, al.u + '|' + al.d + '|' + tipo, JSON.parse(texto))); }
     catch (e) { return; }   // no firmado por la central: se ignora
-    if (tipo === 'e') { v.estado = datos; v.revocado = false; pintar(); }
+    if (tipo === 'e') {
+      v.estado = datos; v.revocado = false;
+      if (typeof datos.pu === 'string' && /^https:\/\//.test(datos.pu) && datos.pu !== al.pu) { al.pu = datos.pu; guardar(); if (al.av) anotarAvisos(al); }   // v1.1: la central dice dónde anotarse
+      pintar();
+    }
     else { const p = v.pend[datos.n]; if (p) { delete v.pend[datos.n]; clearTimeout(p.t); if (!p.silencio) mostrarMsg(datos.m, datos.ok ? 'ok' : 'mal'); } }
   };
   m.onclose = motivo => {
@@ -197,6 +201,7 @@ function pintar() {
   else if (v.claseCon === 'ok' && v.on === false) { con.textContent = '⚠️ La central de la alarma está DESCONECTADA de internet (o sin luz y sin batería). Lo de abajo es lo último que se supo.'; con.className = 'conexion mal'; }
   else if (v.claseCon === 'ok' && v.on) { con.textContent = '✅ Central en línea' + (e && e.t ? ' · actualizado ' + hace(e.t) : ''); con.className = 'conexion ok'; }
   else { con.textContent = v.txtCon || 'Conectando...'; con.className = 'conexion ' + (v.claseCon || ''); }
+  pintarAvisos(al);
   const ban = $('banner');
   if (e) { ban.textContent = NOMBRES[e.s] || e.s; ban.style.backgroundColor = COLORES[e.s] || '#6c757d'; }
   else { ban.textContent = 'Esperando estado...'; ban.style.backgroundColor = '#6c757d'; }
@@ -232,6 +237,7 @@ $('bVolver').onclick = () => { modoAlta = false; pararCamara(); pintar(); };
 $('bQuitar').onclick = () => {
   const al = actual(); if (!al) return;
   if (!confirm('¿Quitar "' + al.a + '" de este celular?\nPara volver a agregarla vas a necesitar un QR nuevo.')) return;
+  if (al.av) borrarAvisos(al);
   desconectar(al.id); delete vivo[al.id]; localStorage.removeItem('n_' + al.id);
   alarmas = alarmas.filter(x => x.id !== al.id); sel = alarmas[0] ? alarmas[0].id : ''; guardar(); pintar();
 };
@@ -271,6 +277,72 @@ $('bEscanear').onclick = async () => {
 function pararCamara() { buscando = false; if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } $('camara').classList.add('oculto'); }
 $('bCancelarCam').onclick = pararCamara;
 
+// ---------------------------------------------------------------- avisos push (v1.1)
+// Las llaves quedan también en IndexedDB para que el service worker pueda descifrar los avisos.
+function abrirDB() {
+  return new Promise((ok, mal) => { const r = indexedDB.open('alarma', 1); r.onupgradeneeded = () => r.result.createObjectStore('llaves'); r.onsuccess = () => ok(r.result); r.onerror = () => mal(r.error); });
+}
+async function guardarLlavesSW() {
+  try {
+    const db = await abrirDB(); const tx = db.transaction('llaves', 'readwrite'); const st = tx.objectStore('llaves');
+    st.clear(); alarmas.forEach(x => st.put({ k: x.k, a: x.a }, x.u + '/' + x.d));
+  } catch (e) {}
+}
+const pushPosible = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const esIphone = /iphone|ipad|ipod/i.test(navigator.userAgent);
+function tokenAvisos(al) { if (!al.tok) { al.tok = b64e(crypto.getRandomValues(new Uint8Array(18))).replace(/[+/=]/g, 'x'); guardar(); } return al.tok; }
+async function suscripcion(pu, pedir) {
+  const reg = await navigator.serviceWorker.ready;
+  const r = await fetch(pu + 'vapid'); if (!r.ok) throw new Error('el programa de avisos no responde (' + r.status + ')');
+  const clave = (await r.json()).k;
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && sub.options && sub.options.applicationServerKey) {
+    const actual = b64e(new Uint8Array(sub.options.applicationServerKey)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (actual !== clave) { await sub.unsubscribe(); sub = null; }
+  }
+  if (!sub && pedir) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64d(clave.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((clave.length + 3) % 4)) });
+  return sub;
+}
+async function anotarAvisos(al, pedir) {
+  const sub = await suscripcion(al.pu, pedir); if (!sub) throw new Error('no hay permiso de notificaciones');
+  const r = await fetch(al.pu + 'anotar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ u: al.u, d: al.d, tok: tokenAvisos(al), sub: sub.toJSON() }) });
+  if (!r.ok) throw new Error(await r.text());
+}
+async function borrarAvisos(al) {
+  try { await fetch(al.pu + 'borrar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ u: al.u, d: al.d, tok: tokenAvisos(al) }) }); } catch (e) {}
+}
+function pintarAvisos(al) {
+  const c = $('avisos'); c.innerHTML = '';
+  if (!al.pu) { c.classList.add('oculto'); return; }
+  c.classList.remove('oculto');
+  const linea = t => { const p = document.createElement('div'); p.textContent = t; c.appendChild(p); };
+  const boton = (t, clase, fn) => { const b = document.createElement('button'); b.className = 'btn ' + clase; b.textContent = t; b.onclick = fn; c.appendChild(b); };
+  if (!pushPosible()) {
+    linea(esIphone && !standalone ? '🔔 Para recibir avisos en el iPhone, primero agregá la app a la pantalla de inicio (Compartir → "Agregar a inicio") y abrila desde el ícono.' : '🔕 Este celular o navegador no permite avisos. Probá con Chrome (Android) o Safari (iPhone, app agregada a inicio).');
+    return;
+  }
+  if (al.av && Notification.permission === 'granted') {
+    linea('🔔 Avisos activados en este celular.');
+    boton('🔕 Desactivar avisos', 'gris', async () => { await borrarAvisos(al); al.av = false; guardar(); pintar(); });
+  } else if (Notification.permission === 'denied') {
+    linea('🔕 Los avisos están bloqueados para esta app. Activalos en Ajustes del celular → Notificaciones.');
+  } else {
+    linea('Recibí un aviso cuando se active, se desactive, se dispare o se corte la luz.');
+    boton('🔔 Activar avisos', 'verde', async ev => {
+      ev.target.disabled = true;
+      try {
+        if (await Notification.requestPermission() !== 'granted') throw new Error('no diste permiso para las notificaciones');
+        await anotarAvisos(al, true); al.av = true; guardar();
+        alarmas.filter(x => x !== al && x.pu === al.pu && !x.av).forEach(x => anotarAvisos(x, true).then(() => { x.av = true; guardar(); pintar(); }).catch(() => {}));
+        mostrarMsg('✅ Listo: vas a recibir los avisos de esta alarma.', 'ok');
+      } catch (e) { mostrarMsg('No se pudieron activar los avisos: ' + e.message, 'mal'); }
+      pintar();
+    });
+  }
+}
+// Al abrir la app se renueva el anotado (el celular a veces cambia la dirección de los avisos)
+function renovarAvisos() { if (!pushPosible() || Notification.permission !== 'granted') return; alarmas.filter(x => x.av && x.pu).forEach(x => anotarAvisos(x, false).catch(() => {})); }
+
 // ---------------------------------------------------------------- instalación
 let promptInstalar = null;
 const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
@@ -301,5 +373,5 @@ if (!window.crypto || !crypto.subtle) {
     else desconectarTodas();   // en segundo plano no gasta datos ni batería
   });
   window.addEventListener('online', conectarTodas);
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(() => { guardarLlavesSW(); renovarAvisos(); }).catch(() => {});
 }
